@@ -11,7 +11,7 @@ from acquire import OUT
 
 D=OUT/'exhibits'; D.mkdir(exist_ok=True)
 C=['#23466d','#ae5d35','#64737d','#4a785d','#815180']
-L={'baseline':'Baseline','research':'Research','csi300':'CSI 300','bp':'B/P','small':'Small size','momentum':'Momentum','reversal':'Reversal','low_vol':'Low volatility'}
+L={'baseline':'Two-factor baseline','research':'Five-factor prototype','csi300':'CSI 300 price index','bp':'B/P','small':'Small size','momentum':'Momentum','reversal':'Reversal','low_vol':'Low volatility'}
 CN={'baseline':'基准模型','research':'研究模型','csi300':'沪深300','bp':'账面市值比','small':'小规模','momentum':'中期动量','reversal':'短期反转','low_vol':'低波动','intercept':'截距','residual':'个股残差','legacy_holdings':'未退出旧仓','fee_effect':'交易成本影响'}
 
 
@@ -37,11 +37,39 @@ def save(f,key):
     f.tight_layout(); f.savefig(D/f'{key}.png',dpi=230,bbox_inches='tight',pad_inches=.12);plt.close(f)
 
 
+def style_exhibits(factors):
+    corr = csv('factor_correlations').groupby('factor')[factors].mean().reindex(factors)
+    vif = csv('factor_vif')[factors]
+    exposures = csv('portfolio_exposures')
+    means = exposures.groupby('model')[factors].mean()
+    names = [CN[k] for k in factors]
+    corr_table = [['因子', *names]]
+    corr_table += [[CN[k], *(num(v) for v in corr.loc[k])] for k in factors]
+    vif_table = [['因子', '月度中位数', '月度最大值']]
+    vif_table += [[CN[k], num(vif[k].median()), num(vif[k].max())] for k in factors]
+    exposure_table = [['因子', '两因子基准', '五因子原型', '原型减基准']]
+    for k in factors:
+        base, prototype = means.loc[['baseline', 'research'], k]
+        exposure_table.append([CN[k], num(base, 3), num(prototype, 3), f'{prototype-base:+.3f}'])
+    excluded = (exposures.equity_weight-exposures.covered_weight).clip(lower=0)
+    pair = corr.where(np.triu(np.ones(corr.shape, dtype=bool), k=1)).stack().abs().idxmax()
+    summary = dict(
+        max_pair=f'{CN[pair[0]]}与{CN[pair[1]]}',
+        max_corr=num(corr.loc[pair[0], pair[1]]),
+        max_vif=num(vif.max().max()),
+        excluded_weight=pct(excluded.max(), 4),
+        low_exposure=num(means.loc['research', 'low_vol'], 3),
+        low_exposure_base=num(means.loc['baseline', 'low_vol'], 3),
+    )
+    return dict(corr=corr_table, vif=vif_table, exposure=exposure_table), summary
+
+
 def main():
     n=csv('daily').set_index('date'); n.index=pd.to_datetime(n.index)
     m={k:csv(f'{k}_monthly') for k in ('baseline','research')}; s=csv('summary').set_index(['segment','model']); a=csv('attribution').set_index('signal'); c=csv('cross'); cov=csv('coverage'); ic=csv('ic').set_index('signal'); gr=csv('groups'); cap=csv('capacity'); overlap=csv('amount_overlap'); holdings=csv('holdings'); meta=json.loads((OUT/'meta.json').read_text())
     assert len(a)==len(m['research'])==len(ic) and np.allclose(a.sum(axis=1),m['research'].net,atol=1e-10,rtol=0)
-    tbl={}; text={**meta}
+    tbl, style_facts = style_exhibits(ic.columns.tolist())
+    text = {**meta, **style_facts}
     for key,ylabel in [('nav','Net asset value (start = 1)'),('drawdown','Drawdown')]:
         f,ax=figure(key)
         for i,k in enumerate(('baseline','research','csi300')):
@@ -67,12 +95,12 @@ def main():
     ax.plot(tt,b.turnover,color=C[0],label=L['baseline'],linewidth=1.35);ax.plot(tt,r.turnover,color=C[1],label=L['research'],linewidth=1.35);ax.set_ylabel('Bought + sold / NAV');ax.yaxis.set_major_formatter(PercentFormatter(1));ax.legend(frameon=False);save(f,'turnover')
     sm=s.loc['full']; sb,sr=sm.loc['baseline'],sm.loc['research']; market=r.benchmark
     bench=dict(annual=sb.benchmark,vol=market.std()*np.sqrt(12),sharpe=market.mean()/market.std()*np.sqrt(12),terminal=n.csi300.iloc[-1],mdd=(n.csi300/n.csi300.cummax()-1).min())
-    fields=[('annual','年化收益率',pct),('vol','年化波动率',pct),('sharpe','夏普比率（无风险利率为零）',num),('mdd','日频最大回撤',pct),('terminal','期末净值',lambda x:num(x,3)),('excess','相对沪深300年化收益',pct),('tracking','年化跟踪误差',pct),('ir','信息比率',num),('turnover','月均双边换手',pct)]
-    tbl['main']=[['指标','基准模型','研究模型','沪深300']]+[[label,fmt(sb[k]),fmt(sr[k]),fmt(bench[k]) if k in bench else '—'] for k,label,fmt in fields]
-    tbl['split']=[['信号期','期数','基准年化','研究年化','沪深300年化','研究最大回撤']]
+    fields=[('annual','年化收益率',pct),('vol','年化波动率',pct),('sharpe','夏普比率（无风险利率为零）',num),('mdd','日频最大回撤',pct),('terminal','期末净值',lambda x:num(x,3)),('excess','相对价格指数年化超额',pct),('tracking','年化跟踪误差',pct),('ir','信息比率',num),('turnover','月均双边换手',pct)]
+    tbl['main']=[['指标','两因子基准','五因子原型','沪深300价格指数']]+[[label,fmt(sb[k]),fmt(sr[k]),fmt(bench[k]) if k in bench else '—'] for k,label,fmt in fields]
+    tbl['split']=[['信号期','期数','基准年化','原型年化','价格指数年化','原型最大回撤']]
     for seg,name in [('full','全部'),('early','前段'),('holdout','后段')]:
         bb,rr=s.loc[(seg,'baseline')],s.loc[(seg,'research')];tbl['split'].append([name,str(int(rr.months)),pct(bb.annual),pct(rr.annual),pct(rr.benchmark),pct(rr.mdd)])
-    tbl['annual']=[['持有期末年份','期数','基准模型','研究模型','沪深300']]
+    tbl['annual']=[['持有期末年份','期数','两因子基准','五因子原型','沪深300价格指数']]
     for yr, data in r.groupby(r.end.str[:4]):
         ix=data.index; tbl['annual'].append([yr,str(len(ix)),pct((1+b.loc[ix,'net']).prod()-1),pct((1+data.net).prod()-1),pct((1+data.benchmark).prod()-1)])
     tbl['ic']=[['因子','均值','为正月份','HAC 95% 区间','Q5−Q1月均']]
@@ -81,7 +109,7 @@ def main():
     tbl['abl']=[['研究规格','全期年化','后段年化','日频最大回撤','月均换手']]
     for key,name in [('research','完整五因子')]+[(f'without_{k}','移除'+CN[k]) for k in ('momentum','reversal','low_vol')]:
         x=sm.loc[key];tbl['abl'].append([name,pct(x.annual),pct(s.loc[('holdout',key),'annual']),pct(x.mdd),pct(x.turnover)])
-    tbl['fees']=[['单边成本','基准年化','研究年化','研究期末净值','研究最大回撤']]
+    tbl['fees']=[['单边成本','基准年化','原型年化','原型期末净值','原型最大回撤']]
     for rate in (0,15,30,50):
         x=[sm.loc[k if rate==15 else f'{k}_{rate}bp'] for k in ('baseline','research')];tbl['fees'].append([f'{rate} bp',pct(x[0].annual),pct(x[1].annual),num(x[1].terminal,3),pct(x[1].mdd)])
     tbl['attr']=[['归因项','月均贡献','单月最低','单月最高']]+[[CN[k],pct(a[k].mean(),3),pct(a[k].min()),pct(a[k].max())] for k in a]
@@ -96,12 +124,14 @@ def main():
     for f0 in (0.5,1,2):
         x=bottleneck*f0;tbl['cap'].append([pct(.10*f0,0),str(len(x)),num(x.min()),num(x.quantile(.1)),num(x.median())])
     mu,se,lo,hi=hac(r.net-b.net)
-    cross_check=(a.sum(axis=1).to_numpy()-r.net).max()
+    stress = n.loc['2023-07-31':'2024-01-22']
+    stress_returns = stress.iloc[-1] / stress.iloc[0] - 1
     text.update(n=str(len(r)), cov_n=str(len(cov)), cov_all=str(int(cov.all_sources.sum())), cov_open=str(int(cov.next_session_open.sum())), cov_amount=str(int(cov.next_session_amount.sum())),
       research_ann=pct(sr.annual), baseline_ann=pct(sb.annual), csi_ann=pct(sb.benchmark), research_dd=pct(sr.mdd), baseline_dd=pct(sb.mdd), csi_dd=pct(bench['mdd']), research_vol=pct(sr.vol), baseline_vol=pct(sb.vol),
       research_nav=num(sr.terminal,3), baseline_nav=num(sb.terminal,3), delta_ann=f'{(sr.annual-sb.annual)*100:+.2f} 个百分点', rel_ann=pct((sr.terminal/sb.terminal)**(12/len(r))-1),
       hac_mu=pct(mu),hac_ci=f'[{pct(lo)}, {pct(hi)}]', research_turn=pct(sr.turnover), base_turn=pct(sb.turnover), full_ic=', '.join(f'{CN[k]} {ic[k].mean():.3f}' for k in ic), overlap_n=str(len(overlap)), overlap_p95=f'{overlap.relative_abs_error.quantile(.95):.2e}', cap_share=f'{cap.adv.notna().sum()}/{len(cap)}', cap_months=str(len(bottleneck)), cap10=num(bottleneck.quantile(.10)), capmedian=num(bottleneck.median()),
-      check=f'{np.abs(a.sum(axis=1).to_numpy()-r.net).max():.2e}', research_fee=pct(sr.fee,3), research_fee50=pct(sm.loc['research_50bp','annual']), product_net=pct((1+sr.annual)*np.exp(-.006)-1), n_early=str(int(s.loc[('early','research'),'months'])), n_late=str(int(s.loc[('holdout','research'),'months'])), late_research=pct(s.loc[('holdout','research'),'annual']),late_baseline=pct(s.loc[('holdout','baseline'),'annual']),early_research=pct(s.loc[('early','research'),'annual']),early_baseline=pct(s.loc[('early','baseline'),'annual']), errors=str(len(csv('source_errors'))), stockmed=num(c.complete.median(),1), min_elig=str(c.eligible.min()), max_elig=str(c.eligible.max()), holdings_min=str(holdings.groupby('signal').size().min()), holdings_max=str(holdings.groupby('signal').size().max()))
+      stress_baseline=pct(stress_returns.baseline), stress_research=pct(stress_returns.research), stress_index=pct(stress_returns.csi300),
+      check=f'{np.abs(a.sum(axis=1).to_numpy()-r.net).max():.2e}', research_fee=pct(sr.fee,3), research_fee50=pct(sm.loc['research_50bp','annual']), product_net=pct((1+sr.annual)*np.exp(-.007)-1), n_early=str(int(s.loc[('early','research'),'months'])), n_late=str(int(s.loc[('holdout','research'),'months'])), late_research=pct(s.loc[('holdout','research'),'annual']),late_baseline=pct(s.loc[('holdout','baseline'),'annual']),early_research=pct(s.loc[('early','research'),'annual']),early_baseline=pct(s.loc[('early','baseline'),'annual']), errors=str(len(csv('source_errors'))), stockmed=num(c.complete.median(),1), min_elig=str(c.eligible.min()), max_elig=str(c.eligible.max()), holdings_min=str(holdings.groupby('signal').size().min()), holdings_max=str(holdings.groupby('signal').size().max()))
     (D/'facts.json').write_text(json.dumps(text,ensure_ascii=False,indent=2)+'\n')
     (D/'tables.json').write_text(json.dumps(tbl,ensure_ascii=False,indent=2)+'\n')
 

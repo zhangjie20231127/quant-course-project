@@ -83,7 +83,7 @@ def rebalance(old, cash, score, allowed, fee):
     return new,cash,actual,target,cost
 
 
-def simulate(model, factors, fee, cfg, attribution=False):
+def simulate(model, factors, fee, cfg, attribution=False, record_holdings=False):
     codes, bench, nx, signals, marked, tradeable, adv, xs, _ = cfg
     px = marked.ffill()
     sessions = [nx[d] for d in signals]
@@ -130,9 +130,10 @@ def simulate(model, factors, fee, cfg, attribution=False):
             post=new.sum()+cash
             w=new/post
             state=(d,pre,post,w,turn,cost,failed,stale)
-            if attribution:
+            if record_holdings or attribution:
                 for c in w[w>0].index:
                     holdings.append((d,day,c,w[c],not tradeable.loc[day,c]))
+            if attribution:
                 for c in traded[traded>1e-12].index:
                     crowd=adv.loc[d,c]
                     caps.append((d,c,traded[c]/pre,crowd,0.10*crowd/(traded[c]/pre)))
@@ -161,6 +162,29 @@ def diagnostics(cfg):
     pd.DataFrame(cross,columns=['signal','eligible','complete','outcomes']).to_csv(OUT/'cross.csv',index=False)
 
 
+def factor_diagnostics(xs, holdings):
+    monthly = pd.concat(
+        {signal: xs[signal].corr() for signal in holdings['research'].signal.unique()},
+        names=['signal', 'factor'],
+    )
+    monthly.to_csv(OUT/'factor_correlations.csv')
+    vifs = {}
+    for signal, correlation in monthly.groupby(level='signal'):
+        vifs[signal] = np.diag(np.linalg.inv(correlation.to_numpy()))
+    pd.DataFrame.from_dict(vifs, orient='index', columns=FACTORS).rename_axis('signal').to_csv(OUT/'factor_vif.csv')
+
+    rows = []
+    for model, positions in holdings.items():
+        for signal, held in positions.groupby('signal'):
+            weights = held.set_index('code').weight
+            scores = xs[signal].reindex(weights.index)
+            matched = scores.notna().all(axis=1)
+            exposure = scores.loc[matched].mul(weights.loc[matched], axis=0).sum()
+            rows.append(dict(model=model, signal=signal, covered_weight=weights[matched].sum(),
+                             equity_weight=weights.sum(), **exposure))
+    pd.DataFrame(rows).to_csv(OUT/'portfolio_exposures.csv', index=False)
+
+
 def stats(month,daily):
     n=len(month); m=month.net; b=month.benchmark; e=m-b
     wealth=np.r_[1.,daily.values]
@@ -173,14 +197,17 @@ def stats(month,daily):
 
 
 def main():
-    cfg=load(); _, bench,nx,signals,*_=cfg
+    OUT.mkdir(parents=True, exist_ok=True)
+    cfg=load(); _, bench,nx,signals,_,_,_,xs,_=cfg
     diagnostics(cfg)
-    navs={}; mons={}; summary=[]
+    navs={}; mons={}; summary=[]; holdings={}
     for name,factors,fee in [(n,f,TAU) for n,f in VARS.items()] + [(f'{m}_{bps}bp',VARS[m],bps/10000) for m in ('baseline','research') for bps in (0,30,50)]:
-        daily,m,a,h,c=simulate(name,factors,fee,cfg,name=='research')
+        primary = name in ('baseline','research')
+        daily,m,a,h,c=simulate(name,factors,fee,cfg,name=='research',record_holdings=primary)
         m['benchmark']=[bench[end]/bench[begin]-1 for begin,end in zip(m.begin,m.end)]
         navs[name]=daily; mons[name]=m
-        if name in ('baseline','research'):
+        if primary:
+            holdings[name] = h
             m.to_csv(OUT/f'{name}_monthly.csv',index=False)
         if name=='research':
             a.to_csv(OUT/'attribution.csv',index=False); h.to_csv(OUT/'holdings.csv',index=False); c.to_csv(OUT/'capacity.csv',index=False)
@@ -189,6 +216,7 @@ def main():
             first_pre=rebased.iloc[0]/(1-selected.fee.iloc[0])
             rebased.iloc[-1]=first_pre*(1+selected.net).prod()
             summary.append(dict(model=name,segment=label,**stats(selected,rebased/first_pre)))
+    factor_diagnostics(xs, holdings)
     dates=navs['research'].index
     navs['csi300']=bench.reindex(dates)/bench.loc[dates[0]]
     pd.DataFrame(navs).rename_axis('date').to_csv(OUT/'daily.csv')
